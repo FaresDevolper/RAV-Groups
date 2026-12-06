@@ -62,10 +62,13 @@ def _decoded(name: str) -> bytes:
 
 @lru_cache(maxsize=128)
 def _font(path: str, size: int) -> ImageFont.FreeTypeFont:
+    # BASIC: الكود نفسه يوصّل الحروف ويعدل الاتجاه (ar)، فنمنع Pillow يسويها مرة ثانية
+    engine = getattr(ImageFont, "Layout", None)
+    kw = {"layout_engine": engine.BASIC} if engine else {}
     if os.path.exists(path):
-        return ImageFont.truetype(path, size)
+        return ImageFont.truetype(path, size, **kw)
     if path in _EMBEDDED:
-        return ImageFont.truetype(io.BytesIO(_decoded(path)), size)
+        return ImageFont.truetype(io.BytesIO(_decoded(path)), size, **kw)
     return ImageFont.load_default()
 
 
@@ -104,6 +107,18 @@ def _circle_logo(data: Optional[bytes], size: int) -> Optional[Image.Image]:
     return out
 
 
+def _plain_logo(data: Optional[bytes], size: int) -> Optional[Image.Image]:
+    """اللوقو كما هو (بدون دائرة ولا إطار) ويحافظ على نسبته داخل المربع."""
+    if not data:
+        return None
+    try:
+        img = Image.open(io.BytesIO(data)).convert("RGBA")
+        scale = size / max(img.size)
+        return img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))), Image.LANCZOS)
+    except Exception:
+        return None
+
+
 def _centered(draw, cx, y, text, font, fill):
     box = draw.textbbox((0, 0), text, font=font)
     w = box[2] - box[0]
@@ -126,13 +141,9 @@ def _draw_slot(canvas, draw, rect, rank, group):
     gap = max(6, int(h * 0.035))
     y = y1 + pad
 
-    logo = _circle_logo(group.get("logo"), logo_size)
+    logo = _plain_logo(group.get("logo"), logo_size)
     if logo:
-        canvas.paste(logo, (cx - logo_size // 2, y), logo)
-        draw.ellipse(
-            (cx - logo_size // 2, y, cx + logo_size // 2, y + logo_size),
-            outline=group.get("color") or (GOLD if rank == 1 else SOFT), width=3,
-        )
+        canvas.paste(logo, (cx - logo.width // 2, y + (logo_size - logo.height) // 2), logo)
         badge = _emoji_image(group.get("emoji"), max(24, logo_size // 3))
         if badge:
             canvas.paste(badge, (cx + logo_size // 2 - badge.width, y + logo_size - badge.height), badge)
@@ -148,7 +159,7 @@ def _draw_slot(canvas, draw, rect, rank, group):
 
     pts = ar(f"{group['points']:,} نقطة")
     pts_font = _fit_text(draw, pts, FONT_REG, 30 if rank == 1 else 26 if big else 19, w - 30)
-    _centered(draw, cx, y, pts, pts_font, GOLD if rank == 1 else SOFT)
+    _centered(draw, cx, y, pts, pts_font, tuple(group["color"]) + (255,) if group.get("color") else (GOLD if rank == 1 else SOFT))
 
 
 def render_top(groups: list, footer: Optional[str] = None) -> io.BytesIO:
@@ -291,11 +302,9 @@ def _draw_announce_card(canvas, rect, rank, card, rows_n):
 
     y = y1 + 52
     logo_size = 84 if big else 70
-    logo = _circle_logo(card.get("logo"), logo_size)
+    logo = _plain_logo(card.get("logo"), logo_size)
     if logo:
-        canvas.paste(logo, (cx - logo_size // 2, y), logo)
-        draw.ellipse((cx - logo_size // 2, y, cx + logo_size // 2, y + logo_size),
-                     outline=accent + (255,), width=3)
+        canvas.paste(logo, (cx - logo.width // 2, y + (logo_size - logo.height) // 2), logo)
         badge = _emoji_image(card.get("emoji"), max(26, logo_size // 3))
         if badge:
             canvas.paste(badge, (cx + logo_size // 2 - badge.width, y + logo_size - badge.height), badge)
