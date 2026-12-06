@@ -15,7 +15,7 @@ from functools import lru_cache
 from typing import Optional
 
 import arabic_reshaper
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 try:
     from bidi import get_display
@@ -131,8 +131,11 @@ def _draw_slot(canvas, draw, rect, rank, group):
         canvas.paste(logo, (cx - logo_size // 2, y), logo)
         draw.ellipse(
             (cx - logo_size // 2, y, cx + logo_size // 2, y + logo_size),
-            outline=GOLD if rank == 1 else SOFT, width=3,
+            outline=group.get("color") or (GOLD if rank == 1 else SOFT), width=3,
         )
+        badge = _emoji_image(group.get("emoji"), max(24, logo_size // 3))
+        if badge:
+            canvas.paste(badge, (cx + logo_size // 2 - badge.width, y + logo_size - badge.height), badge)
         y += logo_size + gap
     else:
         y += int(logo_size * 0.35)
@@ -187,6 +190,224 @@ def debug_slots() -> io.BytesIO:
         draw.text((r[0] + 10, r[1] + 10), str(i), font=font, fill=(255, 0, 0, 255))
     buf = io.BytesIO()
     canvas.save(buf, "PNG")
+    buf.seek(0)
+    return buf
+
+
+# ---------------------------------------------------------------- إيموجي (اختياري)
+_EMOJI_FONT_PATHS = [
+    "assets/NotoColorEmoji.ttf",
+    "NotoColorEmoji.ttf",
+    "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+    "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+    "/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf",
+]
+
+
+@lru_cache(maxsize=64)
+def _emoji_image(emoji: Optional[str], size: int) -> Optional[Image.Image]:
+    """يرسم الإيموجي كصورة. لو ما فيه خط إيموجي بالاستضافة يرجع None وما يظهر شي."""
+    if not emoji:
+        return None
+    for path in _EMOJI_FONT_PATHS:
+        if not os.path.exists(path):
+            continue
+        try:
+            font = ImageFont.truetype(path, 109)
+            tile = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+            ImageDraw.Draw(tile).text((20, 20), emoji, font=font, embedded_color=True)
+            box = tile.getbbox()
+            if not box:
+                continue
+            tile = tile.crop(box)
+            scale = size / max(tile.size)
+            return tile.resize(
+                (max(1, int(tile.width * scale)), max(1, int(tile.height * scale))), Image.LANCZOS
+            )
+        except Exception:
+            continue
+    return None
+
+
+# ---------------------------------------------------------------- بطاقة الإعلان
+MAX_MEMBER_ROWS = 6              # أقصى عدد أعضاء يظهرون في بطاقة القروب الأول
+SIDE_MEMBER_ROWS = 5             # للمركزين الثاني والثالث
+ANNOUNCE_W, ANNOUNCE_H = 1600, 1140
+DEFAULT_ACCENT = (176, 164, 255)
+MUTED = (178, 170, 224, 255)
+PERIOD_LABEL = {"daily": "لهذا اليوم", "weekly": "لهذا الأسبوع", "monthly": "لهذا الشهر"}
+
+
+def _announce_bg(w: int, h: int) -> Image.Image:
+    top = Image.new("RGBA", (w, h), (24, 17, 62, 255))
+    bottom = Image.new("RGBA", (w, h), (11, 9, 32, 255))
+    mask = Image.linear_gradient("L").resize((w, h))
+    base = Image.composite(bottom, top, mask)
+    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse((-200, 120, 700, 760), fill=(104, 82, 214, 150))
+    gd.ellipse((900, -160, 1800, 520), fill=(132, 104, 240, 130))
+    gd.ellipse((500, 700, 1300, 1300), fill=(84, 64, 190, 120))
+    glow = glow.filter(ImageFilter.GaussianBlur(130))
+    base.alpha_composite(glow)
+    return base
+
+
+def _hm(secs: int) -> str:
+    secs = int(secs or 0)
+    return f"{secs // 3600}:{(secs % 3600) // 60:02d}"
+
+
+def _rgb(color) -> tuple:
+    return tuple(color)[:3] if color else DEFAULT_ACCENT
+
+
+def _draw_crown(draw, cx, base_y, accent):
+    w, h = 76, 48
+    x, y = cx - w // 2, base_y - h
+    pts = [(0, h), (0, 14), (18, 30), (38, 0), (58, 30), (76, 14), (76, h)]
+    draw.polygon([(x + px, y + py) for px, py in pts], fill=(232, 226, 255, 255), outline=accent + (255,))
+
+
+def _draw_shield(draw, cx, cy, rank, big, accent):
+    w, h = (60, 72) if big else (50, 60)
+    x, y = cx - w // 2, cy - h // 2
+    pts = [(0, 8), (w / 2, 0), (w, 8), (w, h * 0.55), (w / 2, h), (0, h * 0.55)]
+    draw.polygon([(x + px, y + py) for px, py in pts], fill=(52, 42, 112, 255), outline=accent + (255,), width=3)
+    draw.text((cx, cy - 2), str(rank), font=_font(FONT_BOLD, 32 if big else 26), fill=WHITE, anchor="mm")
+
+
+def _draw_announce_card(canvas, rect, rank, card, rows_n):
+    x1, y1, x2, y2 = rect
+    w = x2 - x1
+    cx = (x1 + x2) // 2
+    big = rank == 1
+    accent = _rgb(card.get("color"))
+    draw = ImageDraw.Draw(canvas, "RGBA")
+
+    if big:
+        _draw_crown(draw, cx, y1 - 34, accent)
+    _draw_shield(draw, cx, y1 + 2, rank, big, accent)
+
+    y = y1 + 52
+    logo_size = 84 if big else 70
+    logo = _circle_logo(card.get("logo"), logo_size)
+    if logo:
+        canvas.paste(logo, (cx - logo_size // 2, y), logo)
+        draw.ellipse((cx - logo_size // 2, y, cx + logo_size // 2, y + logo_size),
+                     outline=accent + (255,), width=3)
+        badge = _emoji_image(card.get("emoji"), max(26, logo_size // 3))
+        if badge:
+            canvas.paste(badge, (cx + logo_size // 2 - badge.width, y + logo_size - badge.height), badge)
+        y += logo_size + 18
+    else:
+        y += 6
+
+    name = ar(card["name"])
+    name_font = _fit_text(draw, name, FONT_BOLD, 46 if big else 38, w - 90, 20)
+    name_y = y + (24 if big else 20)
+    draw.text((cx, name_y), name, font=name_font, fill=WHITE, anchor="mm")
+    if not logo:
+        badge = _emoji_image(card.get("emoji"), 40)
+        if badge:
+            tw = draw.textbbox((0, 0), name, font=name_font)[2]
+            canvas.paste(badge, (int(cx - tw / 2 - badge.width - 10), name_y - badge.height // 2), badge)
+
+    pts_text = ar(f"{int(card['points']):,} نقطة")
+    pts_font = _fit_text(draw, pts_text, FONT_REG, 28 if big else 24, w - 90, 14)
+    draw.text((cx, name_y + (48 if big else 42)), pts_text, font=pts_font,
+              fill=(255, 255, 255, 255) if big else MUTED, anchor="mm")
+
+    # ترويسة الجدول
+    head_y = name_y + (96 if big else 86)
+    msg_x, voice_x = x1 + int(w * 0.12), x1 + int(w * 0.37)
+    head_font = _font(FONT_REG, 16)
+    draw.text((msg_x, head_y), ar("عدد الرسائل"), font=head_font, fill=MUTED, anchor="mm")
+    draw.text((voice_x, head_y), ar("ساعاته بالروم"), font=head_font, fill=MUTED, anchor="mm")
+    draw.line((x1 + 24, head_y + 18, x2 - 24, head_y + 18), fill=accent + (70,), width=1)
+
+    members = (card.get("members") or [])[:rows_n]
+    row_h = 66
+    ry = head_y + 24
+    if not members:
+        draw.text((cx, ry + row_h), ar("لا يوجد نشاط للأعضاء"), font=_font(FONT_REG, 22),
+                  fill=MUTED, anchor="mm")
+        return
+    av_size = 48 if big else 44
+    name_w = int(w * 0.36)
+    for i, m in enumerate(members):
+        cy = ry + i * row_h + row_h // 2
+        ax2 = x2 - 26
+        ax1 = ax2 - av_size
+        av = _circle_logo(m.get("avatar"), av_size)
+        if av:
+            canvas.paste(av, (ax1, cy - av_size // 2), av)
+        else:
+            draw.ellipse((ax1, cy - av_size // 2, ax2, cy + av_size // 2), fill=(84, 72, 150, 255))
+        mname = ar(m.get("name") or "؟")
+        draw.text((ax1 - 12, cy - 10), mname,
+                  font=_fit_text(draw, mname, FONT_BOLD, 21, name_w, 12), fill=WHITE, anchor="rm")
+        uname = "@" + str(m.get("username") or "")
+        draw.text((ax1 - 12, cy + 13), uname,
+                  font=_fit_text(draw, uname, FONT_REG, 15, name_w, 10), fill=MUTED, anchor="rm")
+        num_font = _font(FONT_BOLD, 22)
+        draw.text((msg_x, cy), f"{int(m.get('messages') or 0):,}", font=num_font, fill=WHITE, anchor="mm")
+        draw.text((voice_x, cy), _hm(m.get("voice")), font=num_font, fill=WHITE, anchor="mm")
+        if i < len(members) - 1:
+            ly = cy + row_h // 2
+            draw.line((x1 + 24, ly, x2 - 24, ly), fill=(255, 255, 255, 22), width=1)
+
+
+def render_announce(kind: str, cards: list) -> io.BytesIO:
+    """
+    kind: daily / weekly / monthly
+    cards: أفضل 3 قروبات مرتبة، كل عنصر:
+        {"name", "points", "logo": bytes|None, "color": (r,g,b)|None, "emoji": str|None,
+         "members": [{"name", "username", "avatar": bytes|None, "messages", "voice"}]}
+    """
+    W, H = ANNOUNCE_W, ANNOUNCE_H
+    canvas = _announce_bg(W, H)
+    cx = W // 2
+
+    # أماكن البطاقات: الأول بالوسط وأطول، الثاني يسار، الثالث يمين
+    rects = {
+        1: (cx - 255, 364, cx + 255, 1075),
+        2: (60, 420, 520, 1075),
+        3: (W - 520, 420, W - 60, 1075),
+    }
+
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    for rank, card in enumerate(cards[:3], 1):
+        accent = _rgb(card.get("color"))
+        r = rects[rank]
+        if rank == 1:
+            ImageDraw.Draw(glow).rounded_rectangle(r, radius=40, outline=accent + (200,), width=10)
+        od.rounded_rectangle(r, radius=36, fill=(255, 255, 255, 22),
+                             outline=accent + (210 if rank == 1 else 120,), width=3 if rank == 1 else 2)
+    canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(14)))
+    canvas.alpha_composite(overlay)
+
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    # الترويسة
+    draw.text((cx, 66), "Rav", font=_font(FONT_BOLD, 74), fill=WHITE, anchor="mm")
+    draw.text((cx, 122), "C O M M U N I T Y", font=_font(FONT_REG, 16), fill=MUTED, anchor="mm")
+    title = ar(f"أفضل {min(3, len(cards))} قروبات" if len(cards) < 3 else "أفضل 3 قروبات")
+    draw.text((cx, 190), title, font=_font(FONT_BOLD, 82), fill=(214, 206, 255, 255), anchor="mm")
+    sub = ar(PERIOD_LABEL.get(kind, ""))
+    draw.text((cx, 250), sub, font=_font(FONT_REG, 26), fill=MUTED, anchor="mm")
+    draw.line((cx - 420, 250, cx - 110, 250), fill=(176, 164, 255, 90), width=2)
+    draw.line((cx + 110, 250, cx + 420, 250), fill=(176, 164, 255, 90), width=2)
+
+    for rank, card in enumerate(cards[:3], 1):
+        _draw_announce_card(canvas, rects[rank], rank, card,
+                            MAX_MEMBER_ROWS if rank == 1 else SIDE_MEMBER_ROWS)
+
+    draw.text((cx, H - 30), "RAV COMMUNITY", font=_font(FONT_REG, 18), fill=(178, 170, 224, 150), anchor="mm")
+
+    buf = io.BytesIO()
+    canvas.convert("RGB").save(buf, "PNG", optimize=True)
     buf.seek(0)
     return buf
 
