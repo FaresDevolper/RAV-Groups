@@ -6,19 +6,24 @@ main.py - بوت توب القروبات (نسخة الأوامر العربية
 
 الملفات (3 فقط): main.py, top_image.py, requirements.txt
 
-المتغيرات (على Render تحطها في Environment، وعلى جهازك في ملف .env):
+المتغيرات (على الاستضافة تحطها في Environment، وعلى جهازك في ملف .env):
   TOKEN=توكن_البوت
   GUILD_ID=آيدي_السيرفر      (اختياري)
   TIMEZONE=Asia/Riyadh       (اختياري)
+
+التشخيص : كل سطر يبدأ بـ [تشخيص] في الكونسول، وفيه سبب أي مشكلة بالعربي
 """
 
 import asyncio
+import base64
 import io
 import logging
 import os
 import random
 import re
+import sys
 import time
+import traceback
 from datetime import date, datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -30,14 +35,15 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 from PIL import Image
 
-from top_image import debug_slots, render_top
+from top_image import MAX_MEMBER_ROWS, debug_slots, render_announce, render_top
+import group_control
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("grouptop")
 
 # ============================== الإعدادات ==============================
-TOKEN = os.getenv("TOKEN")
+TOKEN = (os.getenv("TOKEN") or "").strip()
 GUILD_ID = os.getenv("GUILD_ID")
 TZ = ZoneInfo(os.getenv("TIMEZONE", "Asia/Riyadh"))
 DB_PATH = os.getenv("DB_PATH", "data.db")
@@ -83,6 +89,81 @@ ROLE_RE = re.compile(r"<@&(\d+)>")
 USER_RE = re.compile(r"<@!?(\d+)>")
 CHAN_RE = re.compile(r"<#(\d+)>")
 ANY_MENTION_RE = re.compile(r"<(@&|@!?|#)\d+>")
+
+
+# ============================== التشخيص ==============================
+FORBIDDEN_HINTS = {
+    50001: "البوت ما يشوف الروم أو ما عنده Access",
+    50013: "ناقص البوت صلاحية في الروم أو السيرفر",
+    160002: "ناقص البوت صلاحية قراءة سجل الرسائل عشان يرد",
+    50007: "العضو قافل الرسائل الخاصة",
+}
+
+
+def diag(text: str):
+    """يطبع سطر تشخيص في كونسول الاستضافة"""
+    print(f"[تشخيص] {text}", flush=True)
+
+
+def token_bot_id(token: Optional[str]) -> Optional[int]:
+    """رقم البوت المشفر في أول جزء من التوكن (آمن للعرض وليس السر)"""
+    try:
+        part = (token or "").strip().split(".")[0]
+        part += "=" * (-len(part) % 4)
+        return int(base64.urlsafe_b64decode(part))
+    except Exception:
+        return None
+
+
+def explain(error: BaseException) -> str:
+    """يحول أي خطأ إلى سبب مفهوم بالعربي"""
+    name = type(error).__name__
+    module = type(error).__module__ or ""
+
+    if isinstance(error, discord.PrivilegedIntentsRequired):
+        return ("الـ Intents المميزة مقفلة في Developer Portal | فعّل Message Content Intent "
+                "و Server Members Intent من تبويب Bot")
+    if isinstance(error, discord.LoginFailure):
+        return "التوكن غلط أو انعمل له Reset | حط التوكن الصحيح في المتغير TOKEN"
+    if isinstance(error, discord.Forbidden):
+        hint = FORBIDDEN_HINTS.get(error.code, "ناقص البوت صلاحية")
+        return f"ديسكورد رفض ({error.code}) {hint} | {error.text}"
+    if isinstance(error, discord.NotFound):
+        return f"العنصر المطلوب غير موجود ({error.code}) {error.text} | غالباً روم أو رسالة أو رول انحذف"
+    if isinstance(error, discord.HTTPException):
+        if error.status == 429:
+            return "ديسكورد حاظر الاتصال مؤقتاً (429) | غالباً IP الاستضافة محظور أو ضغط الطلبات عالي"
+        return f"ديسكورد رجّع خطأ {error.status} ({error.code}) : {error.text}"
+    if module.startswith(("sqlite3", "aiosqlite")):
+        return ("مشكلة في قاعدة البيانات SQLite | تأكد إن ملف القاعدة قابل للكتابة وإن ما فيه "
+                f"نسختين من البوت تشتغل عليه ({name} : {error})")
+    if isinstance(error, FileNotFoundError):
+        return f"ملف ناقص أو مساره غلط ، تأكد من الخطوط والصور جنب top_image : {error}"
+    if isinstance(error, asyncio.TimeoutError):
+        return "انتهت المهلة قبل ما يجي رد | غالباً ديسكورد أو الشبكة بطيئة"
+    if module.startswith("aiohttp"):
+        return f"مشكلة اتصال بالشبكة ({name}) | جرب مرة ثانية"
+    if isinstance(error, (KeyError, AttributeError, TypeError, ValueError, IndexError)):
+        return f"خطأ في الكود من نوع {name} : {error}"
+    return f"خطأ غير متوقع من نوع {name} : {error}"
+
+
+def channel_missing(channel, me, files: bool = False, everyone: bool = False) -> list:
+    """يرجع قائمة الصلاحيات الناقصة للبوت في الروم"""
+    if channel is None or me is None:
+        return []
+    perms = channel.permissions_for(me)
+    needed = {
+        "view_channel": "رؤية الروم",
+        "send_messages": "إرسال الرسائل",
+        "read_message_history": "قراءة سجل الرسائل (مطلوبة للرد)",
+        "embed_links": "تضمين الروابط",
+    }
+    if files:
+        needed["attach_files"] = "إرفاق الملفات"
+    if everyone:
+        needed["mention_everyone"] = "منشن everyone"
+    return [label for attr, label in needed.items() if not getattr(perms, attr, False)]
 
 
 def fmt_time(secs: int) -> str:
@@ -322,6 +403,17 @@ class Database:
             (start.isoformat(), end.isoformat(), guild_id, limit),
         )
 
+    async def members_between(self, guild_id, group_id, start: date, end: date):
+        return await self._all(
+            """SELECT user_id, SUM(points) AS p, SUM(messages), SUM(voice_secs)
+               FROM activity
+               WHERE guild_id = ? AND group_id = ? AND user_id > 0
+                     AND day BETWEEN ? AND ?
+               GROUP BY user_id HAVING p > 0
+               ORDER BY p DESC""",
+            (guild_id, group_id, start.isoformat(), end.isoformat()),
+        )
+
     # ---- سجل الفائزين ----
     async def add_winner(self, guild_id, kind, start: date, end: date, role_id, name, points):
         await self._run(
@@ -497,12 +589,33 @@ class PeriodView(discord.ui.View):
         super().__init__(timeout=None)
         self.add_item(PeriodSelect())
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item):
+        diag(f"فشلت قائمة اختيار الفترة | السبب : {explain(error)}")
+        traceback.print_exception(type(error), error, error.__traceback__)
+        text = "صار خطأ ، حاول مرة ثانية"
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(text, ephemeral=True)
+            else:
+                await interaction.response.send_message(text, ephemeral=True)
+        except discord.HTTPException:
+            pass
+
 
 # ============================== أدوات قراءة الأوامر ==============================
 async def say(msg: discord.Message, text: Optional[str] = None, **kwargs):
-    return await msg.reply(
-        text, mention_author=False, allowed_mentions=discord.AllowedMentions.none(), **kwargs
-    )
+    allowed = discord.AllowedMentions.none()
+    try:
+        return await msg.reply(text, mention_author=False, allowed_mentions=allowed, **kwargs)
+    except discord.HTTPException as e:
+        diag(f"فشل الرد على الرسالة | السبب : {explain(e)} | أحاول الإرسال في الروم بدون رد")
+        files = [kwargs["file"]] if kwargs.get("file") else list(kwargs.get("files") or [])
+        for f in files:
+            try:
+                f.reset()
+            except Exception:
+                pass
+        return await msg.channel.send(text, allowed_mentions=allowed, **kwargs)
 
 
 def parse_period(args) -> Optional[str]:
@@ -583,6 +696,10 @@ def match_command(content: str):
     return None
 
 
+def command_first_words() -> set:
+    return {prefix[0] for prefix, _, _, _ in COMMANDS}
+
+
 # ============================== البوت ==============================
 class GroupTopBot(commands.Bot):
     def __init__(self):
@@ -600,6 +717,11 @@ class GroupTopBot(commands.Bot):
         self.trigger_cd: dict = {}
         self.cmd_cd: dict = {}
         self.last_checked_day: Optional[date] = None
+        # التشخيص
+        self.msgs_seen = 0
+        self.last_seen: Optional[float] = None
+        self.diag_cd: dict = {}
+        self.diag_checked = False
 
     def today(self) -> date:
         return datetime.now(TZ).date()
@@ -607,8 +729,13 @@ class GroupTopBot(commands.Bot):
     # ---- تهيئة ----
     async def setup_hook(self):
         await self.db.connect()
+        await group_control.init_db(self.db)
         self.add_view(PeriodView())
-        await self.start_web()
+        self.add_view(group_control.ControlPanelView())
+        try:
+            await self.start_web()
+        except Exception as e:
+            diag(f"فشل تشغيل سيرفر الويب | السبب : {explain(e)} | البوت يكمل بدونه")
 
         # ما عاد فيه أوامر سلاش: نزامن شجرة فاضية عشان تنحذف الأوامر القديمة من ديسكورد
         try:
@@ -622,9 +749,10 @@ class GroupTopBot(commands.Bot):
         self.voice_tracker.start()
         self.board_updater.start()
         self.day_watcher.start()
+        self.heartbeat.start()
 
     async def start_web(self):
-        """سيرفر صغير يشتغل فقط على Render (لما يكون فيه PORT) عشان UptimeRobot."""
+        """سيرفر صغير يشتغل فقط على الاستضافة (لما يكون فيه PORT) عشان UptimeRobot."""
         port = os.environ.get("PORT")
         if not port:
             return
@@ -634,6 +762,7 @@ class GroupTopBot(commands.Bot):
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", int(port)).start()
         log.info("web server on port %s", port)
+        diag(f"سيرفر الويب شغال على المنفذ {port}")
 
     async def close(self):
         try:
@@ -644,6 +773,62 @@ class GroupTopBot(commands.Bot):
 
     async def on_ready(self):
         log.info("Logged in as %s (%s)", self.user, self.user.id)
+        if not self.diag_checked:
+            self.diag_checked = True
+            try:
+                await self.startup_check()
+            except Exception as e:
+                diag(f"فشل الفحص الذاتي | السبب : {explain(e)}")
+                traceback.print_exc()
+
+    async def on_error(self, event_method, *args, **kwargs):
+        error = sys.exc_info()[1]
+        diag(f"صار خطأ داخل الحدث {event_method}")
+        if error is not None:
+            diag(f"السبب : {explain(error)}")
+        traceback.print_exc()
+
+    # ---- الفحص الذاتي عند التشغيل ----
+    async def startup_check(self):
+        diag("بدأ الفحص الذاتي")
+        diag(f"المتصل : {self.user} ({self.user.id})")
+        diag(f"Message Content Intent في الكود : {'مفعّل' if self.intents.message_content else 'مقفل'}")
+        diag(f"Server Members Intent في الكود : {'مفعّل' if self.intents.members else 'مقفل'}")
+        diag("ملاحظة : لو البوت اتصل بدون خطأ فالـ Intents مفعّلة في Developer Portal")
+        diag(f"ملف قاعدة البيانات : {DB_PATH}")
+
+        if not self.guilds:
+            diag("تنبيه : البوت مو داخل أي سيرفر")
+
+        for guild in self.guilds:
+            groups = await self.get_groups(guild.id)
+            diag(f"السيرفر : {guild.name} ({guild.id}) | القروبات المسجلة {len(groups)}")
+            if not groups:
+                diag("تنبيه : ما فيه قروبات مسجلة | النقاط ما تنحسب قبل ما تسجل القروبات بأمر اضافة قروب")
+            for role_id, group_name in groups.items():
+                if guild.get_role(role_id) is None:
+                    diag(f"تنبيه : رول القروب {group_name} ({role_id}) غير موجود في السيرفر")
+
+            rows = await self.db._all(
+                "SELECT board_channel, announce_channel FROM settings WHERE guild_id=?", (guild.id,)
+            )
+            for board, announce in rows:
+                for label, channel_id, needs_everyone in (
+                    ("روم اللوحة", board, False),
+                    ("روم الإعلانات", announce, True),
+                ):
+                    if not channel_id:
+                        continue
+                    channel = guild.get_channel(channel_id)
+                    if channel is None:
+                        diag(f"تنبيه : {label} {channel_id} غير موجود أو البوت ما يشوفه")
+                        continue
+                    missing = channel_missing(channel, guild.me, files=True, everyone=needs_everyone)
+                    if missing:
+                        diag(f"تنبيه : ناقص البوت في {label} : {' | '.join(missing)}")
+                    else:
+                        diag(f"صلاحيات البوت في {label} سليمة")
+        diag("انتهى الفحص الذاتي")
 
     # ---- كاشات مساعدة ----
     async def get_groups(self, guild_id) -> dict:
@@ -676,7 +861,8 @@ class GroupTopBot(commands.Bot):
         rows = await self.db.top_groups(guild.id, period, today)
         if not rows:
             return None
-        key = (today.isoformat(), tuple((r[0], r[1], r[3], len(r[2] or b"")) for r in rows))
+        extras = await group_control.get_extras(self.db, guild.id)
+        key = (today.isoformat(), tuple((r[0], r[1], r[3], len(r[2] or b""), extras.get(r[0])) for r in rows))
         cached = self.render_cache.get((guild.id, period))
         if cached and cached[0] == key:
             return io.BytesIO(cached[1])
@@ -689,6 +875,7 @@ class GroupTopBot(commands.Bot):
                 "logo": r[2],
                 "progress": (max(int(r[3]), 0) / top_pts) if top_pts > 0 else 0.0,
                 "rank": i + 1,
+                **group_control.card_extras(extras, r[0]),
             }
             for i, r in enumerate(rows)
         ]
@@ -699,34 +886,71 @@ class GroupTopBot(commands.Bot):
         return io.BytesIO(data)
 
     # ---- الرسائل ----
+    def diag_empty(self, message: discord.Message):
+        """رسالة وصلت بدون نص ولا مرفقات : يمكن Message Content Intent مقفل"""
+        if message.content or message.attachments or message.stickers or message.embeds:
+            return
+        now = time.monotonic()
+        if now - self.diag_cd.get("empty", 0) < 600:
+            return
+        self.diag_cd["empty"] = now
+        diag("وصلت رسالة بدون نص ولا مرفقات | لو تكرر هذا مع رسائل نصية عادية فغالباً "
+             "Message Content Intent مقفل في Developer Portal")
+
+    def diag_unmatched(self, message: discord.Message):
+        """رسالة تبدأ مثل أمر لكن ما تطابقت مع أي أمر"""
+        tokens = message.content.split()
+        if not tokens or normalize(tokens[0]) not in command_first_words():
+            return
+        key = ("unmatched", message.author.id)
+        now = time.monotonic()
+        if now - self.diag_cd.get(key, 0) < 30:
+            return
+        self.diag_cd[key] = now
+        diag(f"الرسالة تبدأ مثل أمر لكن ما تطابقت مع أي أمر مسجل | النص : {message.content[:80]!r}")
+
     async def on_message(self, message: discord.Message):
+        self.msgs_seen += 1
+        self.last_seen = time.monotonic()
         if message.author.bot or message.guild is None:
             return
 
+        self.diag_empty(message)
         found = match_command(message.content)
-        if found:
-            func, admin, args = found
+        if not found:
+            self.diag_unmatched(message)
+            await self.count_message(message)
+            return
+
+        func, admin, args = found
+        where = getattr(message.channel, "name", "؟")
+        diag(f"وصل أمر {func.__name__} من {message.author} ({message.author.id}) في #{where}")
+        try:
             if admin and not message.author.guild_permissions.manage_guild:
+                diag("رفض الأمر : العضو ما عنده صلاحية Manage Server")
                 await say(message, "هذا الأمر للإدارة فقط.")
                 return
             if not admin:
                 now = time.monotonic()
                 if now - self.cmd_cd.get(message.author.id, 0) < COMMAND_COOLDOWN:
+                    diag("تجاهل الأمر بسبب الانتظار بين الأوامر")
                     return
                 self.cmd_cd[message.author.id] = now
+            missing = channel_missing(message.channel, message.guild.me, files=True)
+            if missing:
+                diag(f"تنبيه : ناقص البوت في هذا الروم : {' | '.join(missing)}")
+            await func(self, message, args)
+            diag(f"تم تنفيذ الأمر {func.__name__}")
+        except discord.HTTPException as e:
+            log.exception("command reply failed")
+            diag(f"فشل الأمر {func.__name__} | السبب : {explain(e)}")
+        except Exception as e:
+            log.exception("command error")
+            diag(f"خطأ داخل الأمر {func.__name__} | السبب : {explain(e)}")
             try:
-                await func(self, message, args)
+                await say(message, "صار خطأ ، حاول مرة ثانية.")
             except discord.HTTPException:
-                log.exception("command reply failed")
-            except Exception:
-                log.exception("command error")
-                try:
-                    await say(message, "صار خطأ ، حاول مرة ثانية.")
-                except discord.HTTPException:
-                    pass
-            return
-
-        await self.count_message(message)
+                pass
 
     async def count_message(self, message: discord.Message):
         guild = message.guild
@@ -756,34 +980,43 @@ class GroupTopBot(commands.Bot):
     async def flush_loop(self):
         try:
             await self.db.flush()
-        except Exception:
+        except Exception as e:
             log.exception("flush failed")
+            diag(f"فشل حفظ النقاط في القاعدة | السبب : {explain(e)}")
 
     @tasks.loop(seconds=60)
     async def voice_tracker(self):
-        day = self.today().isoformat()
-        for guild in self.guilds:
-            groups = await self.get_groups(guild.id)
-            if not groups:
-                continue
-            ignored = await self.get_ignored(guild.id)
-            for ch in guild.channels:
-                if not isinstance(ch, (discord.VoiceChannel, discord.StageChannel)):
+        try:
+            day = self.today().isoformat()
+            for guild in self.guilds:
+                groups = await self.get_groups(guild.id)
+                if not groups:
                     continue
-                if ch.id in ignored or ch == guild.afk_channel:
-                    continue
-                humans = [m for m in ch.members if not m.bot]
-                if len(humans) < MIN_VOICE_USERS:
-                    continue
-                for m in humans:
-                    if m.voice is None or m.voice.self_deaf or m.voice.deaf:
+                ignored = await self.get_ignored(guild.id)
+                for ch in guild.channels:
+                    if not isinstance(ch, (discord.VoiceChannel, discord.StageChannel)):
                         continue
-                    group_id = self.pick_group(m, groups)
-                    if group_id is None:
+                    if ch.id in ignored or ch == guild.afk_channel:
                         continue
-                    self.db.add_activity(
-                        guild.id, m.id, group_id, day, secs=60, pts=VOICE_POINTS_PER_MINUTE
-                    )
+                    humans = [m for m in ch.members if not m.bot]
+                    if len(humans) < MIN_VOICE_USERS:
+                        continue
+                    for m in humans:
+                        if m.voice is None or m.voice.self_deaf or m.voice.deaf:
+                            continue
+                        group_id = self.pick_group(m, groups)
+                        if group_id is None:
+                            continue
+                        self.db.add_activity(
+                            guild.id, m.id, group_id, day, secs=60, pts=VOICE_POINTS_PER_MINUTE
+                        )
+        except Exception as e:
+            log.exception("voice tracker failed")
+            diag(f"فشل تتبع الفويس | السبب : {explain(e)}")
+
+    @voice_tracker.before_loop
+    async def before_voice_tracker(self):
+        await self.wait_until_ready()
 
     @tasks.loop(minutes=BOARD_REFRESH_MINUTES)
     async def board_updater(self):
@@ -792,12 +1025,18 @@ class GroupTopBot(commands.Bot):
             if guild:
                 try:
                     await self.update_board(guild, channel_id, message_id, period or DEFAULT_PERIOD)
-                except Exception:
+                except Exception as e:
                     log.exception("board update failed for guild %s", guild_id)
+                    diag(f"فشل تحديث اللوحة | السبب : {explain(e)}")
+
+    @board_updater.before_loop
+    async def before_board_updater(self):
+        await self.wait_until_ready()
 
     async def update_board(self, guild, channel_id, message_id, period):
         channel = guild.get_channel(channel_id)
         if channel is None:
+            diag(f"روم اللوحة {channel_id} غير موجود أو البوت ما يشوفه")
             return
         buf = await self.build_image(guild, period)
         if buf is None:
@@ -820,28 +1059,63 @@ class GroupTopBot(commands.Bot):
     @tasks.loop(seconds=30)
     async def day_watcher(self):
         """عند تغير اليوم (وعند تشغيل البوت) يرسل الإعلانات المستحقة ويحدّث اللوحات."""
-        today = self.today()
-        if today == self.last_checked_day:
-            return
-        self.last_checked_day = today
-        await self.db.flush()
-        for row in await self.db.announce_settings():
-            try:
-                await self.run_announcements(row, today)
-            except Exception:
-                log.exception("announcements failed for guild %s", row["guild_id"])
-        for guild_id, channel_id, message_id, period in await self.db.all_boards():
-            guild = self.get_guild(guild_id)
-            if guild:
+        try:
+            today = self.today()
+            if today == self.last_checked_day:
+                return
+            self.last_checked_day = today
+            await self.db.flush()
+            for row in await self.db.announce_settings():
                 try:
-                    await self.update_board(guild, channel_id, message_id, period or DEFAULT_PERIOD)
-                except Exception:
-                    log.exception("board update failed for guild %s", guild_id)
+                    await self.run_announcements(row, today)
+                except Exception as e:
+                    log.exception("announcements failed for guild %s", row["guild_id"])
+                    diag(f"فشلت الإعلانات التلقائية | السبب : {explain(e)}")
+            for guild_id, channel_id, message_id, period in await self.db.all_boards():
+                guild = self.get_guild(guild_id)
+                if guild:
+                    try:
+                        await self.update_board(guild, channel_id, message_id, period or DEFAULT_PERIOD)
+                    except Exception as e:
+                        log.exception("board update failed for guild %s", guild_id)
+                        diag(f"فشل تحديث اللوحة | السبب : {explain(e)}")
+        except Exception as e:
+            log.exception("day watcher failed")
+            diag(f"فشلت مراقبة تغير اليوم | السبب : {explain(e)}")
+
+    @day_watcher.before_loop
+    async def before_day_watcher(self):
+        # لازم ننتظر جاهزية البوت وإلا ما يلاقي السيرفرات ويتأجل الإعلان لليوم الثاني
+        await self.wait_until_ready()
+
+    @tasks.loop(minutes=10)
+    async def heartbeat(self):
+        """نبض كل 10 دقايق : يطبع حالة البوت ويعيد تشغيل أي مهمة خلفية توقفت"""
+        latency = self.latency
+        latency_text = "غير معروف" if (latency != latency or latency == float("inf")) else f"{round(latency * 1000)} ms"
+        if self.last_seen is None:
+            age = "ما وصلت أي رسالة للبوت من وقت التشغيل"
+        else:
+            age = f"آخر رسالة وصلت قبل {int((time.monotonic() - self.last_seen) // 60)} دقيقة"
+        diag(f"نبض : متصل | تأخر الاتصال {latency_text} | مجموع الرسائل {self.msgs_seen} | {age}")
+        for name in ("flush_loop", "voice_tracker", "board_updater", "day_watcher"):
+            task = getattr(self, name)
+            if not task.is_running():
+                diag(f"المهمة الخلفية {name} متوقفة | أعيد تشغيلها")
+                try:
+                    task.start()
+                except Exception as e:
+                    diag(f"فشل إعادة تشغيل {name} | السبب : {explain(e)}")
+
+    @heartbeat.before_loop
+    async def before_heartbeat(self):
+        await self.wait_until_ready()
 
     async def run_announcements(self, row: dict, today: date):
         guild = self.get_guild(row["guild_id"])
         channel = guild.get_channel(row["announce_channel"]) if guild else None
         if channel is None:
+            diag(f"روم الإعلانات {row['announce_channel']} غير موجود أو البوت ما يشوفه")
             return
         yesterday = today - timedelta(days=1)
 
@@ -860,18 +1134,64 @@ class GroupTopBot(commands.Bot):
                 await self.announce(guild, channel, kind, start, end)
                 await self.db.mark_announced(guild.id, column, end)
 
-    async def announce(self, guild, channel, kind: str, start: date, end: date):
+    async def post_announcement(self, guild, channel, kind: str, start: date, end: date, ping: bool) -> bool:
         rows = await self.db.top_groups_between(guild.id, start, end, limit=3)
         if not rows or rows[0][3] <= 0:
-            return
-        await channel.send(
-            build_announcement(kind, rows),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        await self.db.add_winner(guild.id, kind, start, end, rows[0][0], rows[0][1], int(rows[0][3]))
+            return False
+        sem = asyncio.Semaphore(8)
+
+        async def avatar_of(member):
+            async with sem:
+                try:
+                    return await member.display_avatar.replace(size=64, format="png").read()
+                except Exception:
+                    return None
+
+        extras = await group_control.get_extras(self.db, guild.id)
+        cards = []
+        for r in rows:
+            found = []
+            for user_id, pts, msgs, secs in await self.db.members_between(guild.id, r[0], start, end):
+                member = guild.get_member(user_id)
+                if member:
+                    found.append((member, int(msgs), int(secs)))
+            avatars = await asyncio.gather(*(avatar_of(m) for m, _, _ in found[:MAX_MEMBER_ROWS]))
+            members = []
+            for i, (member, msgs, secs) in enumerate(found):
+                members.append({
+                    "name": member.display_name,
+                    "username": member.name,
+                    "avatar": avatars[i] if i < len(avatars) else None,
+                    "messages": msgs,
+                    "voice": secs,
+                })
+            cards.append({"name": r[1], "points": int(r[3]), "logo": r[2], "members": members,
+                          **group_control.card_extras(extras, r[0])})
+        buf = await asyncio.to_thread(render_announce, kind, cards)
+        file = discord.File(buf, "top_groups.png")
+        if ping:
+            await channel.send(
+                "@everyone @here", file=file,
+                allowed_mentions=discord.AllowedMentions(everyone=True),
+            )
+        else:
+            await channel.send(file=file, allowed_mentions=discord.AllowedMentions.none())
+        return True
+
+    async def announce(self, guild, channel, kind: str, start: date, end: date):
+        rows = await self.db.top_groups_between(guild.id, start, end, limit=1)
+        sent = await self.post_announcement(guild, channel, kind, start, end, ping=True)
+        if sent and rows:
+            await self.db.add_winner(guild.id, kind, start, end, rows[0][0], rows[0][1], int(rows[0][3]))
+            if kind == "daily":
+                await group_control.on_daily_win(self, guild, rows[0][0])
 
 
 bot = GroupTopBot()
+group_control.setup(
+    bot, cmd=cmd, say=say, roles_in=roles_in, first_member=first_member,
+    first_channel=first_channel, diag=diag, explain=explain,
+)
 
 
 # ============================== أوامر الأعضاء ==============================
@@ -879,6 +1199,7 @@ bot = GroupTopBot()
 async def c_top_groups(bot: GroupTopBot, msg: discord.Message, args):
     now = time.monotonic()
     if now - bot.trigger_cd.get(msg.channel.id, 0) < 10:
+        diag("تجاهل توب القروبات : انطلب قبل أقل من 10 ثواني في نفس الروم")
         return
     bot.trigger_cd[msg.channel.id] = now
     period = parse_period(args) or DEFAULT_PERIOD
@@ -1239,12 +1560,12 @@ async def c_test_announce(bot: GroupTopBot, msg: discord.Message, args):
         return
     days = {"daily": 1, "weekly": 7, "monthly": 30}[kind]
     today = bot.today()
-    rows = await bot.db.top_groups_between(msg.guild.id, today - timedelta(days=days - 1), today, limit=3)
-    if not rows or rows[0][3] <= 0:
-        await say(msg, "ما فيه نقاط كافية للتجربة بعد.")
+    start = today - timedelta(days=days - 1)
+    sent = await bot.post_announcement(msg.guild, channel, kind, start, today, ping=False)
+    if not sent:
+        await say(msg, "ما فيه نقاط كافية للتجربة بعد")
         return
-    await channel.send(build_announcement(kind, rows), allowed_mentions=discord.AllowedMentions.none())
-    await say(msg, f"تم إرسال التجربة في {channel.mention} ✅")
+    await say(msg, f"تم إرسال التجربة في {channel.mention} بدون منشن")
 
 
 @cmd("استثناء روم", "استثناء", admin=True)
@@ -1302,7 +1623,36 @@ async def c_debug_slots(bot: GroupTopBot, msg: discord.Message, args):
     await say(msg, file=discord.File(buf, "debug.png"))
 
 
-if __name__ == "__main__":
+# ============================== التشغيل ==============================
+async def main():
     if not TOKEN:
-        raise SystemExit("ضع التوكن في ملف .env بهذا الشكل: TOKEN=xxxxx")
-    bot.run(TOKEN)
+        raise SystemExit("ضع التوكن في ملف .env بهذا الشكل : TOKEN=xxxxx")
+    diag(f"التوكن المقروء يخص البوت رقم {token_bot_id(TOKEN)} | تأكد إنه نفس بوت التوب")
+    delay = 900
+    async with bot:
+        while True:
+            try:
+                await bot.login(TOKEN)
+                break
+            except discord.LoginFailure as e:
+                diag(f"فشل تسجيل الدخول | السبب : {explain(e)}")
+                raise
+            except discord.HTTPException as e:
+                if e.status != 429:
+                    diag(f"فشل تسجيل الدخول | السبب : {explain(e)}")
+                    raise
+                diag(f"ديسكورد حاظر الاتصال مؤقتاً (429) نعيد المحاولة بعد {delay // 60} دقيقة")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 3600)
+        try:
+            await bot.connect()
+        except discord.PrivilegedIntentsRequired as e:
+            diag(f"فشل الاتصال | السبب : {explain(e)}")
+            raise
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
